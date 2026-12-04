@@ -1,0 +1,9 @@
+!Makefile
+*.checked
+*.smt2
+*.o
+out_c/
+out_krml/
+out_rust/
+bench_and_test
+bench_and_test_asan
