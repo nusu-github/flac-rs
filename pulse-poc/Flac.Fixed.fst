@@ -54,6 +54,7 @@ let i64_to_i32_safe (x: I64.t{Int.fits (I64.v x) 32}) : Tot (y: I32.t{I32.v y ==
   lemma_i64_to_i32_exact x;
   Cast.int64_to_int32 x
 
+[@@"opaque_to_smt"]
 let fixed_step_inv
   (order: S.fixed_order)
   (d0: Seq.seq I32.t)
@@ -69,6 +70,14 @@ let fixed_step_inv
    let pref = S.spec_fixed_restore_prefix order warmup rint i in
    forall (k: nat). k < order + i ==> I32.v (Seq.index cur k) == Seq.index pref k)
 
+let lemma_fixed_inv_init
+  (order: S.fixed_order)
+  (d0 res: Seq.seq I32.t)
+  : Lemma
+    (requires Seq.length d0 == order + Seq.length res)
+    (ensures fixed_step_inv order d0 res d0 0) =
+  reveal_opaque (`%fixed_step_inv) (fixed_step_inv order d0 res d0 0)
+
 let lemma_fixed_step_advance
   (order: S.fixed_order)
   (d0 res cur: Seq.seq I32.t)
@@ -76,11 +85,14 @@ let lemma_fixed_step_advance
   (v_out: I32.t)
   : Lemma
     (requires
+      Seq.length d0 == order + Seq.length res /\
+      Seq.length cur == Seq.length d0 /\
       fixed_step_inv order d0 res cur i /\
       i < Seq.length res /\
       I32.v v_out == I32.v (Seq.index res i) + S.fixed_predict order (seq_i32_to_int cur) (order + i))
     (ensures
       fixed_step_inv order d0 res (Seq.upd cur (order + i) v_out) (i + 1)) =
+  reveal_opaque (`%fixed_step_inv) (fixed_step_inv order d0 res cur i);
   let warmup = seq_i32_to_int (Seq.slice d0 0 order) in
   let rint = seq_i32_to_int res in
   let prev = S.spec_fixed_restore_prefix order warmup rint i in
@@ -90,7 +102,8 @@ let lemma_fixed_step_advance
   let cur' = Seq.upd cur (order + i) v_out in
   assert (forall (k: nat). k < order + i ==> I32.v (Seq.index cur' k) == Seq.index prev k);
   assert (forall (k: nat). k < order + i ==> Seq.index next k == Seq.index prev k);
-  assert (forall (k: nat). k < order + (i + 1) ==> I32.v (Seq.index cur' k) == Seq.index next k)
+  assert (forall (k: nat). k < order + (i + 1) ==> I32.v (Seq.index cur' k) == Seq.index next k);
+  reveal_opaque (`%fixed_step_inv) (fixed_step_inv order d0 res cur' (i + 1))
 
 let lemma_fixed_next_fits32
   (order: S.fixed_order)
@@ -98,11 +111,14 @@ let lemma_fixed_next_fits32
   (i: nat)
   : Lemma
     (requires
+      Seq.length d0 == order + Seq.length res /\
+      Seq.length cur == Seq.length d0 /\
       fixed_step_inv order d0 res cur i /\
       i < Seq.length res /\
       fixed_results_fit32 order (seq_i32_to_int (Seq.slice d0 0 order)) (seq_i32_to_int res))
     (ensures
       Int.fits (I32.v (Seq.index res i) + S.fixed_predict order (seq_i32_to_int cur) (order + i)) 32) =
+  reveal_opaque (`%fixed_step_inv) (fixed_step_inv order d0 res cur i);
   let warmup = seq_i32_to_int (Seq.slice d0 0 order) in
   let rint = seq_i32_to_int res in
   let prev = S.spec_fixed_restore_prefix order warmup rint i in
@@ -111,28 +127,284 @@ let lemma_fixed_next_fits32
   lemma_fixed_restore_prefix_agrees order warmup rint (i + 1) (Seq.length res) (order + i);
   assert (Seq.index next (order + i) == Seq.index (S.spec_fixed_restore order warmup rint) (order + i))
 
-(**
- * Formally verified FLAC Fixed Predictor Signal Restoration (orders 0..4).
- * Uses 64-bit intermediate arithmetic (like FLAC__fixed_restore_signal_wide)
- * so signed overflow UB is mathematically impossible.
- *
- * Layout:
- *   residual[0 .. data_len-1]
- *   data[0 .. order-1]            = warmup samples (preserved)
- *   data[order .. order+data_len-1] = restored output samples
- *)
+let lemma_fixed_predict_eval
+  (order: S.fixed_order)
+  (cur: Seq.seq I32.t)
+  (i: nat{order + i <= Seq.length cur})
+  : Lemma (
+      S.fixed_predict order (seq_i32_to_int cur) (order + i) ==
+      (match order with
+       | 0 -> 0
+       | 1 -> I32.v (Seq.index cur i)
+       | 2 -> 2 * I32.v (Seq.index cur (i + 1)) - I32.v (Seq.index cur i)
+       | 3 -> 3 * I32.v (Seq.index cur (i + 2)) - 3 * I32.v (Seq.index cur (i + 1)) + I32.v (Seq.index cur i)
+       | 4 -> 4 * I32.v (Seq.index cur (i + 3)) - 6 * I32.v (Seq.index cur (i + 2))
+              + 4 * I32.v (Seq.index cur (i + 1)) - I32.v (Seq.index cur i))) =
+  ()
+
 let lemma_fixed_inv_done
   (order: S.fixed_order)
   (d0 res cur: Seq.seq I32.t)
   : Lemma
-    (requires fixed_step_inv order d0 res cur (Seq.length res))
+    (requires
+      Seq.length d0 == order + Seq.length res /\
+      fixed_step_inv order d0 res cur (Seq.length res))
     (ensures
       Seq.length cur == Seq.length d0 /\
       seq_i32_to_int cur `Seq.equal`
         S.spec_fixed_restore order (seq_i32_to_int (Seq.slice d0 0 order)) (seq_i32_to_int res)) =
-  ()
+  reveal_opaque (`%fixed_step_inv) (fixed_step_inv order d0 res cur (Seq.length res))
 
-#push-options "--z3rlimit 20 --fuel 1 --ifuel 1"
+#push-options "--z3rlimit 20 --fuel 0 --ifuel 0"
+fn fixed_restore_order0
+  (residual: A.array I32.t) (data_len: SZ.t) (data: A.array I32.t)
+  (#p_r: perm)
+  (#res: erased (Seq.seq I32.t){Seq.length res == SZ.v data_len})
+  (#d0: erased (Seq.seq I32.t){Seq.length d0 == SZ.v data_len})
+requires
+  A.pts_to residual #p_r res ** A.pts_to data d0
+ensures exists* d'.
+  A.pts_to residual #p_r res ** A.pts_to data d' **
+  pure (fixed_step_inv 0 d0 res d' (SZ.v data_len))
+{
+  lemma_fixed_inv_init 0 d0 res;
+  let mut i = 0sz;
+  while (SZ.lt !i data_len)
+    invariant live i invariant live data invariant A.pts_to residual #p_r res
+    invariant pure (
+      SZ.v !i <= SZ.v data_len /\
+      Seq.length (value_of data) == SZ.v data_len /\
+      fixed_step_inv 0 d0 res (value_of data) (SZ.v !i)
+    )
+    decreases (SZ.v data_len - SZ.v !i)
+  {
+    let vi = !i;
+    with cur. assert (A.pts_to data cur);
+    let r = residual.(vi);
+    lemma_fixed_predict_eval 0 cur (SZ.v vi);
+    lemma_fixed_step_advance 0 d0 res cur (SZ.v vi) r;
+    data.(vi) <- r;
+    i := SZ.add vi 1sz;
+  };
+}
+
+fn fixed_restore_order1
+  (residual: A.array I32.t) (data_len: SZ.t) (data: A.array I32.t)
+  (#p_r: perm)
+  (#res: erased (Seq.seq I32.t){Seq.length res == SZ.v data_len})
+  (#d0: erased (Seq.seq I32.t){Seq.length d0 == 1 + SZ.v data_len})
+requires
+  A.pts_to residual #p_r res ** A.pts_to data d0 **
+  pure (SZ.fits (1 + SZ.v data_len) /\
+        fixed_results_fit32 1 (seq_i32_to_int (Seq.slice d0 0 1)) (seq_i32_to_int res))
+ensures exists* d'.
+  A.pts_to residual #p_r res ** A.pts_to data d' **
+  pure (fixed_step_inv 1 d0 res d' (SZ.v data_len))
+{
+  assert_norm (pow2 31 == 2147483648);
+  assert_norm (pow2 63 == 9223372036854775808);
+  lemma_fixed_inv_init 1 d0 res;
+  let mut s0 = Cast.int32_to_int64 (data.(0sz));
+  let mut i = 0sz;
+  while (SZ.lt !i data_len)
+    invariant live i invariant live s0 invariant live data invariant A.pts_to residual #p_r res
+    invariant pure (
+      SZ.v !i <= SZ.v data_len /\
+      Seq.length (value_of data) == 1 + SZ.v data_len /\
+      fixed_step_inv 1 d0 res (value_of data) (SZ.v !i) /\
+      I64.v !s0 == I32.v (Seq.index (value_of data) (SZ.v !i))
+    )
+    decreases (SZ.v data_len - SZ.v !i)
+  {
+    let vi = !i;
+    let idx = SZ.add 1sz vi;
+    with cur. assert (A.pts_to data cur);
+    lemma_fixed_predict_eval 1 cur (SZ.v vi);
+    lemma_fixed_next_fits32 1 d0 res cur (SZ.v vi);
+    let r = Cast.int32_to_int64 (residual.(vi));
+    let n0 = I64.add !s0 r;
+    let out = i64_to_i32_safe n0;
+    lemma_fixed_step_advance 1 d0 res cur (SZ.v vi) out;
+    data.(idx) <- out;
+    s0 := n0;
+    i := SZ.add vi 1sz;
+  };
+}
+
+fn fixed_restore_order2
+  (residual: A.array I32.t) (data_len: SZ.t) (data: A.array I32.t)
+  (#p_r: perm)
+  (#res: erased (Seq.seq I32.t){Seq.length res == SZ.v data_len})
+  (#d0: erased (Seq.seq I32.t){Seq.length d0 == 2 + SZ.v data_len})
+requires
+  A.pts_to residual #p_r res ** A.pts_to data d0 **
+  pure (SZ.fits (2 + SZ.v data_len) /\
+        fixed_results_fit32 2 (seq_i32_to_int (Seq.slice d0 0 2)) (seq_i32_to_int res))
+ensures exists* d'.
+  A.pts_to residual #p_r res ** A.pts_to data d' **
+  pure (fixed_step_inv 2 d0 res d' (SZ.v data_len))
+{
+  assert_norm (pow2 31 == 2147483648);
+  assert_norm (pow2 63 == 9223372036854775808);
+  lemma_fixed_inv_init 2 d0 res;
+  let w0 = Cast.int32_to_int64 (data.(0sz));
+  let w1 = Cast.int32_to_int64 (data.(1sz));
+  let mut s0 = w1;
+  let mut s1 = I64.sub w1 w0;
+  let mut i = 0sz;
+  while (SZ.lt !i data_len)
+    invariant live i invariant live s0 invariant live s1 invariant live data invariant A.pts_to residual #p_r res
+    invariant pure (
+      SZ.v !i <= SZ.v data_len /\
+      Seq.length (value_of data) == 2 + SZ.v data_len /\
+      fixed_step_inv 2 d0 res (value_of data) (SZ.v !i) /\
+      I64.v !s0 == I32.v (Seq.index (value_of data) (SZ.v !i + 1)) /\
+      I64.v !s1 == I32.v (Seq.index (value_of data) (SZ.v !i + 1)) - I32.v (Seq.index (value_of data) (SZ.v !i))
+    )
+    decreases (SZ.v data_len - SZ.v !i)
+  {
+    let vi = !i;
+    let idx = SZ.add 2sz vi;
+    with cur. assert (A.pts_to data cur);
+    lemma_fixed_predict_eval 2 cur (SZ.v vi);
+    lemma_fixed_next_fits32 2 d0 res cur (SZ.v vi);
+    let r = Cast.int32_to_int64 (residual.(vi));
+    let n1 = I64.add !s1 r;
+    let n0 = I64.add !s0 n1;
+    let out = i64_to_i32_safe n0;
+    lemma_fixed_step_advance 2 d0 res cur (SZ.v vi) out;
+    data.(idx) <- out;
+    s1 := n1;
+    s0 := n0;
+    i := SZ.add vi 1sz;
+  };
+}
+
+fn fixed_restore_order3
+  (residual: A.array I32.t) (data_len: SZ.t) (data: A.array I32.t)
+  (#p_r: perm)
+  (#res: erased (Seq.seq I32.t){Seq.length res == SZ.v data_len})
+  (#d0: erased (Seq.seq I32.t){Seq.length d0 == 3 + SZ.v data_len})
+requires
+  A.pts_to residual #p_r res ** A.pts_to data d0 **
+  pure (SZ.fits (3 + SZ.v data_len) /\
+        fixed_results_fit32 3 (seq_i32_to_int (Seq.slice d0 0 3)) (seq_i32_to_int res))
+ensures exists* d'.
+  A.pts_to residual #p_r res ** A.pts_to data d' **
+  pure (fixed_step_inv 3 d0 res d' (SZ.v data_len))
+{
+  assert_norm (pow2 31 == 2147483648);
+  assert_norm (pow2 63 == 9223372036854775808);
+  lemma_fixed_inv_init 3 d0 res;
+  let w0 = Cast.int32_to_int64 (data.(0sz));
+  let w1 = Cast.int32_to_int64 (data.(1sz));
+  let w2 = Cast.int32_to_int64 (data.(2sz));
+  let d10 = I64.sub w1 w0;
+  let d21 = I64.sub w2 w1;
+  let mut s0 = w2;
+  let mut s1 = d21;
+  let mut s2 = I64.sub d21 d10;
+  let mut i = 0sz;
+  while (SZ.lt !i data_len)
+    invariant live i invariant live s0 invariant live s1 invariant live s2
+    invariant live data invariant A.pts_to residual #p_r res
+    invariant pure (
+      SZ.v !i <= SZ.v data_len /\
+      Seq.length (value_of data) == 3 + SZ.v data_len /\
+      fixed_step_inv 3 d0 res (value_of data) (SZ.v !i) /\
+      I64.v !s0 == I32.v (Seq.index (value_of data) (SZ.v !i + 2)) /\
+      I64.v !s1 == I32.v (Seq.index (value_of data) (SZ.v !i + 2)) - I32.v (Seq.index (value_of data) (SZ.v !i + 1)) /\
+      I64.v !s2 == I32.v (Seq.index (value_of data) (SZ.v !i + 2)) - 2 * I32.v (Seq.index (value_of data) (SZ.v !i + 1))
+                   + I32.v (Seq.index (value_of data) (SZ.v !i))
+    )
+    decreases (SZ.v data_len - SZ.v !i)
+  {
+    let vi = !i;
+    let idx = SZ.add 3sz vi;
+    with cur. assert (A.pts_to data cur);
+    lemma_fixed_predict_eval 3 cur (SZ.v vi);
+    lemma_fixed_next_fits32 3 d0 res cur (SZ.v vi);
+    let r = Cast.int32_to_int64 (residual.(vi));
+    let n2 = I64.add !s2 r;
+    let n1 = I64.add !s1 n2;
+    let n0 = I64.add !s0 n1;
+    let out = i64_to_i32_safe n0;
+    lemma_fixed_step_advance 3 d0 res cur (SZ.v vi) out;
+    data.(idx) <- out;
+    s2 := n2;
+    s1 := n1;
+    s0 := n0;
+    i := SZ.add vi 1sz;
+  };
+}
+
+fn fixed_restore_order4
+  (residual: A.array I32.t) (data_len: SZ.t) (data: A.array I32.t)
+  (#p_r: perm)
+  (#res: erased (Seq.seq I32.t){Seq.length res == SZ.v data_len})
+  (#d0: erased (Seq.seq I32.t){Seq.length d0 == 4 + SZ.v data_len})
+requires
+  A.pts_to residual #p_r res ** A.pts_to data d0 **
+  pure (SZ.fits (4 + SZ.v data_len) /\
+        fixed_results_fit32 4 (seq_i32_to_int (Seq.slice d0 0 4)) (seq_i32_to_int res))
+ensures exists* d'.
+  A.pts_to residual #p_r res ** A.pts_to data d' **
+  pure (fixed_step_inv 4 d0 res d' (SZ.v data_len))
+{
+  assert_norm (pow2 31 == 2147483648);
+  assert_norm (pow2 63 == 9223372036854775808);
+  lemma_fixed_inv_init 4 d0 res;
+  let w0 = Cast.int32_to_int64 (data.(0sz));
+  let w1 = Cast.int32_to_int64 (data.(1sz));
+  let w2 = Cast.int32_to_int64 (data.(2sz));
+  let w3 = Cast.int32_to_int64 (data.(3sz));
+  let d10 = I64.sub w1 w0;
+  let d21 = I64.sub w2 w1;
+  let d32 = I64.sub w3 w2;
+  let dd1 = I64.sub d21 d10;
+  let dd2 = I64.sub d32 d21;
+  let mut s0 = w3;
+  let mut s1 = d32;
+  let mut s2 = dd2;
+  let mut s3 = I64.sub dd2 dd1;
+  let mut i = 0sz;
+  while (SZ.lt !i data_len)
+    invariant live i invariant live s0 invariant live s1 invariant live s2 invariant live s3
+    invariant live data invariant A.pts_to residual #p_r res
+    invariant pure (
+      SZ.v !i <= SZ.v data_len /\
+      Seq.length (value_of data) == 4 + SZ.v data_len /\
+      fixed_step_inv 4 d0 res (value_of data) (SZ.v !i) /\
+      I64.v !s0 == I32.v (Seq.index (value_of data) (SZ.v !i + 3)) /\
+      I64.v !s1 == I32.v (Seq.index (value_of data) (SZ.v !i + 3)) - I32.v (Seq.index (value_of data) (SZ.v !i + 2)) /\
+      I64.v !s2 == I32.v (Seq.index (value_of data) (SZ.v !i + 3)) - 2 * I32.v (Seq.index (value_of data) (SZ.v !i + 2))
+                   + I32.v (Seq.index (value_of data) (SZ.v !i + 1)) /\
+      I64.v !s3 == I32.v (Seq.index (value_of data) (SZ.v !i + 3)) - 3 * I32.v (Seq.index (value_of data) (SZ.v !i + 2))
+                   + 3 * I32.v (Seq.index (value_of data) (SZ.v !i + 1)) - I32.v (Seq.index (value_of data) (SZ.v !i))
+    )
+    decreases (SZ.v data_len - SZ.v !i)
+  {
+    let vi = !i;
+    let idx = SZ.add 4sz vi;
+    with cur. assert (A.pts_to data cur);
+    lemma_fixed_predict_eval 4 cur (SZ.v vi);
+    lemma_fixed_next_fits32 4 d0 res cur (SZ.v vi);
+    let r = Cast.int32_to_int64 (residual.(vi));
+    let n3 = I64.add !s3 r;
+    let n2 = I64.add !s2 n3;
+    let n1 = I64.add !s1 n2;
+    let n0 = I64.add !s0 n1;
+    let out = i64_to_i32_safe n0;
+    lemma_fixed_step_advance 4 d0 res cur (SZ.v vi) out;
+    data.(idx) <- out;
+    s3 := n3;
+    s2 := n2;
+    s1 := n1;
+    s0 := n0;
+    i := SZ.add vi 1sz;
+  };
+}
+
 fn fixed_restore_signal_wide
   (residual: A.array I32.t)
   (data_len: SZ.t)
@@ -157,122 +429,31 @@ ensures exists* d'.
       S.spec_fixed_restore (U32.v order) (seq_i32_to_int (Seq.slice d0 0 (U32.v order))) (seq_i32_to_int res)
   )
 {
-  let ord = SZ.uint32_to_sizet order;
-  let mut i = 0sz;
   if (order = 0ul) {
-    while (SZ.lt !i data_len)
-      invariant live i
-      invariant live data
-      invariant A.pts_to residual #p_r res
-      invariant pure (fixed_step_inv 0 d0 res (value_of data) (SZ.v !i))
-      decreases (SZ.v data_len - SZ.v !i)
-    {
-      let vi = !i;
-      with cur. assert (A.pts_to data cur);
-      let r = residual.(vi);
-      lemma_fixed_step_advance 0 d0 res cur (SZ.v vi) r;
-      data.(vi) <- r;
-      i := SZ.add vi 1sz;
-    };
+    fixed_restore_order0 residual data_len data;
     with d'. assert (A.pts_to data d');
     lemma_fixed_inv_done 0 d0 res d';
+    ();
   } else if (order = 1ul) {
-    while (SZ.lt !i data_len)
-      invariant live i
-      invariant live data
-      invariant A.pts_to residual #p_r res
-      invariant pure (fixed_step_inv 1 d0 res (value_of data) (SZ.v !i))
-      decreases (SZ.v data_len - SZ.v !i)
-    {
-      let vi = !i;
-      let idx = SZ.add ord vi;
-      with cur. assert (A.pts_to data cur);
-      lemma_fixed_next_fits32 1 d0 res cur (SZ.v vi);
-      let r = Cast.int32_to_int64 (residual.(vi));
-      let d1 = Cast.int32_to_int64 (data.(SZ.sub idx 1sz));
-      let s64 = I64.add r d1;
-      let out = i64_to_i32_safe s64;
-      lemma_fixed_step_advance 1 d0 res cur (SZ.v vi) out;
-      data.(idx) <- out;
-      i := SZ.add vi 1sz;
-    };
+    fixed_restore_order1 residual data_len data;
     with d'. assert (A.pts_to data d');
     lemma_fixed_inv_done 1 d0 res d';
+    ();
   } else if (order = 2ul) {
-    while (SZ.lt !i data_len)
-      invariant live i
-      invariant live data
-      invariant A.pts_to residual #p_r res
-      invariant pure (fixed_step_inv 2 d0 res (value_of data) (SZ.v !i))
-      decreases (SZ.v data_len - SZ.v !i)
-    {
-      let vi = !i;
-      let idx = SZ.add ord vi;
-      with cur. assert (A.pts_to data cur);
-      lemma_fixed_next_fits32 2 d0 res cur (SZ.v vi);
-      let r = Cast.int32_to_int64 (residual.(vi));
-      let d1 = Cast.int32_to_int64 (data.(SZ.sub idx 1sz));
-      let d2 = Cast.int32_to_int64 (data.(SZ.sub idx 2sz));
-      let pred = I64.sub (I64.mul 2L d1) d2;
-      let s64 = I64.add r pred;
-      let out = i64_to_i32_safe s64;
-      lemma_fixed_step_advance 2 d0 res cur (SZ.v vi) out;
-      data.(idx) <- out;
-      i := SZ.add vi 1sz;
-    };
+    fixed_restore_order2 residual data_len data;
     with d'. assert (A.pts_to data d');
     lemma_fixed_inv_done 2 d0 res d';
+    ();
   } else if (order = 3ul) {
-    while (SZ.lt !i data_len)
-      invariant live i
-      invariant live data
-      invariant A.pts_to residual #p_r res
-      invariant pure (fixed_step_inv 3 d0 res (value_of data) (SZ.v !i))
-      decreases (SZ.v data_len - SZ.v !i)
-    {
-      let vi = !i;
-      let idx = SZ.add ord vi;
-      with cur. assert (A.pts_to data cur);
-      lemma_fixed_next_fits32 3 d0 res cur (SZ.v vi);
-      let r = Cast.int32_to_int64 (residual.(vi));
-      let d1 = Cast.int32_to_int64 (data.(SZ.sub idx 1sz));
-      let d2 = Cast.int32_to_int64 (data.(SZ.sub idx 2sz));
-      let d3 = Cast.int32_to_int64 (data.(SZ.sub idx 3sz));
-      let pred = I64.add (I64.sub (I64.mul 3L d1) (I64.mul 3L d2)) d3;
-      let s64 = I64.add r pred;
-      let out = i64_to_i32_safe s64;
-      lemma_fixed_step_advance 3 d0 res cur (SZ.v vi) out;
-      data.(idx) <- out;
-      i := SZ.add vi 1sz;
-    };
+    fixed_restore_order3 residual data_len data;
     with d'. assert (A.pts_to data d');
     lemma_fixed_inv_done 3 d0 res d';
+    ();
   } else {
-    while (SZ.lt !i data_len)
-      invariant live i
-      invariant live data
-      invariant A.pts_to residual #p_r res
-      invariant pure (fixed_step_inv 4 d0 res (value_of data) (SZ.v !i))
-      decreases (SZ.v data_len - SZ.v !i)
-    {
-      let vi = !i;
-      let idx = SZ.add ord vi;
-      with cur. assert (A.pts_to data cur);
-      lemma_fixed_next_fits32 4 d0 res cur (SZ.v vi);
-      let r = Cast.int32_to_int64 (residual.(vi));
-      let d1 = Cast.int32_to_int64 (data.(SZ.sub idx 1sz));
-      let d2 = Cast.int32_to_int64 (data.(SZ.sub idx 2sz));
-      let d3 = Cast.int32_to_int64 (data.(SZ.sub idx 3sz));
-      let d4 = Cast.int32_to_int64 (data.(SZ.sub idx 4sz));
-      let pred = I64.sub (I64.add (I64.sub (I64.mul 4L d1) (I64.mul 6L d2)) (I64.mul 4L d3)) d4;
-      let s64 = I64.add r pred;
-      let out = i64_to_i32_safe s64;
-      lemma_fixed_step_advance 4 d0 res cur (SZ.v vi) out;
-      data.(idx) <- out;
-      i := SZ.add vi 1sz;
-    };
+    fixed_restore_order4 residual data_len data;
     with d'. assert (A.pts_to data d');
     lemma_fixed_inv_done 4 d0 res d';
-  };
+    ();
+  }
 }
 #pop-options

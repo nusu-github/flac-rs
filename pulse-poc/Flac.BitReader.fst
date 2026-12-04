@@ -139,6 +139,72 @@ let lemma_reservoir_refill_be64
   reveal_opaque (`%reservoir_inv) (reservoir_inv s (SZ.add byte_pos 8sz) w 64ul pos);
   assert_norm (pow2 0 == 1)
 
+let lemma_reservoir_refill_unaligned_be64
+  (s: Seq.seq U8.t{SZ.fits (Seq.length s)})
+  (byte_pos: SZ.t)
+  (bit_buf: U64.t)
+  (bit_cnt: U32.t)
+  (pos: nat)
+  (w: U64.t)
+  : Lemma
+    (requires
+      reservoir_inv s byte_pos bit_buf bit_cnt pos /\
+      U32.v bit_cnt <= 56 /\
+      SZ.v byte_pos + 8 <= Seq.length s /\
+      U64.v w == BS.bits_val s (8 * SZ.v byte_pos) 64)
+    (ensures (
+      let free_bits = U32.sub 64ul bit_cnt in
+      let add_bytes = U32.shift_right free_bits 3ul in
+      let add_bits = U32.shift_left add_bytes 3ul in
+      1 <= U32.v add_bytes /\ U32.v add_bytes <= 8 /\
+      8 <= U32.v add_bits /\ U32.v add_bits <= 64 /\
+      U32.v bit_cnt + U32.v add_bits <= 64 /\
+      U32.v bit_cnt + U32.v add_bits > 56 /\
+      (let rshift = U32.sub 64ul add_bits in
+       U32.v rshift < 64 /\
+       (let top_w = U64.shift_right w rshift in
+        let rem_sh = U32.sub free_bits add_bits in
+        U32.v rem_sh < 8 /\
+        (let aligned = U64.shift_left top_w rem_sh in
+         U64.v bit_buf + U64.v aligned < pow2 64 /\
+         reservoir_inv s
+           (SZ.add byte_pos (SZ.uint32_to_sizet add_bytes))
+           (U64.add bit_buf aligned)
+           (U32.add bit_cnt add_bits)
+           pos))))) =
+  reveal_opaque (`%reservoir_inv) (reservoir_inv s byte_pos bit_buf bit_cnt pos);
+  assert_norm (pow2 3 == 8);
+  assert_norm (pow2 0 == 1);
+  let free_bits = U32.sub 64ul bit_cnt in
+  let add_bytes = U32.shift_right free_bits 3ul in
+  let add_bits = U32.shift_left add_bytes 3ul in
+  assert (U32.v add_bytes == (64 - U32.v bit_cnt) / 8);
+  assert (1 <= U32.v add_bytes /\ U32.v add_bytes <= 8);
+  M.small_mod (U32.v add_bytes * 8) (pow2 32);
+  assert (U32.v add_bits == 8 * U32.v add_bytes);
+  assert (8 <= U32.v add_bits /\ U32.v add_bits <= 64);
+  assert (U32.v bit_cnt + U32.v add_bits <= 64);
+  assert (U32.v bit_cnt + U32.v add_bits > 56);
+  let rshift = U32.sub 64ul add_bits in
+  assert (U32.v rshift < 64);
+  let top_w = U64.shift_right w rshift in
+  let rem_sh = U32.sub free_bits add_bits in
+  assert (U32.v rem_sh == 64 - (U32.v bit_cnt + U32.v add_bits));
+  assert (U32.v rem_sh < 8);
+  BS.lemma_reservoir_read_top s (8 * SZ.v byte_pos) 64 (U32.v add_bits);
+  assert (U64.v top_w == BS.bits_val s (8 * SZ.v byte_pos) (U32.v add_bits));
+  BS.lemma_reservoir_refill_chunk s pos (U32.v bit_cnt) (U32.v add_bits);
+  let aligned = U64.shift_left top_w rem_sh in
+  M.small_mod (U64.v top_w * pow2 (U32.v rem_sh)) (pow2 64);
+  assert (U64.v aligned == U64.v top_w * pow2 (U32.v rem_sh));
+  assert (U64.v bit_buf + U64.v aligned < pow2 64);
+  reveal_opaque (`%reservoir_inv)
+    (reservoir_inv s
+      (SZ.add byte_pos (SZ.uint32_to_sizet add_bytes))
+      (U64.add bit_buf aligned)
+      (U32.add bit_cnt add_bits)
+      pos)
+
 let lemma_reservoir_read_bits
   (s: Seq.seq U8.t)
   (byte_pos: SZ.t)
@@ -425,37 +491,100 @@ ensures
 {
   let cur_cnt = !bit_cnt;
   let cur_bp = !byte_pos;
-  with bb0. assert (R.pts_to bit_buf bb0);
-  lemma_reservoir_pos_bounds s cur_bp bb0 cur_cnt pos;
-  if (U32.eq cur_cnt 0ul && SZ.lte 8sz (SZ.sub byte_len cur_bp)) {
-    let w = BO.load_be64 buf cur_bp;
-    lemma_reservoir_refill_be64 s cur_bp bb0 pos w;
-    bit_buf := w;
-    byte_pos := SZ.add cur_bp 8sz;
-    bit_cnt := 64ul;
-  } else {
-    while (U32.lte !bit_cnt 56ul && SZ.lt !byte_pos byte_len)
-      invariant A.pts_to buf #p_b s
-      invariant live byte_pos
-      invariant live bit_buf
-      invariant live bit_cnt
-      invariant pure (
-        SZ.v (value_of byte_pos) <= SZ.v byte_len /\
-        reservoir_inv s (value_of byte_pos) (value_of bit_buf) (value_of bit_cnt) pos
-      )
-      decreases (SZ.v byte_len - SZ.v !byte_pos)
-    {
-      let bp = !byte_pos;
-      let bb = !bit_buf;
-      let bc = !bit_cnt;
-      lemma_reservoir_refill_one_byte s bp bb bc pos;
-      let b = buf.(bp);
-      let b64 = Cast.uint8_to_uint64 b;
-      let sh = U32.sub 56ul bc;
-      bit_buf := U64.add bb (U64.shift_left b64 sh);
-      bit_cnt := U32.add bc 8ul;
-      byte_pos := SZ.add bp 1sz;
+  let cur_bb = !bit_buf;
+  lemma_reservoir_pos_bounds s cur_bp cur_bb cur_cnt pos;
+  if (U32.lte cur_cnt 56ul) {
+    if (SZ.lte 8sz (SZ.sub byte_len cur_bp)) {
+      let w = BO.load_be64 buf cur_bp;
+      if (U32.eq cur_cnt 0ul) {
+        lemma_reservoir_refill_be64 s cur_bp cur_bb pos w;
+        bit_buf := w;
+        byte_pos := SZ.add cur_bp 8sz;
+        bit_cnt := 64ul;
+      } else {
+        lemma_reservoir_refill_unaligned_be64 s cur_bp cur_bb cur_cnt pos w;
+        let free_bits = U32.sub 64ul cur_cnt;
+        let add_bytes = U32.shift_right free_bits 3ul;
+        let add_bits = U32.shift_left add_bytes 3ul;
+        let top_w = U64.shift_right w (U32.sub 64ul add_bits);
+        let rem_sh = U32.sub free_bits add_bits;
+        let aligned = U64.shift_left top_w rem_sh;
+        bit_buf := U64.add cur_bb aligned;
+        bit_cnt := U32.add cur_cnt add_bits;
+        byte_pos := SZ.add cur_bp (SZ.uint32_to_sizet add_bytes);
+      };
+    } else {
+      while (U32.lte !bit_cnt 56ul && SZ.lt !byte_pos byte_len)
+        invariant A.pts_to buf #p_b s
+        invariant live byte_pos
+        invariant live bit_buf
+        invariant live bit_cnt
+        invariant pure (
+          SZ.v (value_of byte_pos) <= SZ.v byte_len /\
+          reservoir_inv s (value_of byte_pos) (value_of bit_buf) (value_of bit_cnt) pos
+        )
+        decreases (SZ.v byte_len - SZ.v !byte_pos)
+      {
+        let bp = !byte_pos;
+        let bb = !bit_buf;
+        let bc = !bit_cnt;
+        lemma_reservoir_refill_one_byte s bp bb bc pos;
+        let b = buf.(bp);
+        let b64 = Cast.uint8_to_uint64 b;
+        let sh = U32.sub 56ul bc;
+        bit_buf := U64.add bb (U64.shift_left b64 sh);
+        bit_cnt := U32.add bc 8ul;
+        byte_pos := SZ.add bp 1sz;
+      };
     };
+  };
+}
+#pop-options
+
+(** Tiny branchless 64-bit unaligned pre-refill when <= 32 bits and >= 8 bytes remain *)
+#push-options "--z3rlimit 20 --fuel 0 --ifuel 0"
+fn br_refill_fast64
+  (buf: A.array U8.t)
+  (byte_len: SZ.t)
+  (byte_pos: R.ref SZ.t)
+  (bit_buf: R.ref U64.t)
+  (bit_cnt: R.ref U32.t)
+  (#p_b: perm)
+  (#s: erased (Seq.seq U8.t){Seq.length s == SZ.v byte_len})
+  (#pos: erased nat)
+requires
+  A.pts_to buf #p_b s **
+  (exists* bp bb bc.
+    R.pts_to byte_pos bp **
+    R.pts_to bit_buf bb **
+    R.pts_to bit_cnt bc **
+    pure (reservoir_inv s bp bb bc pos))
+ensures
+  A.pts_to buf #p_b s **
+  (exists* bp' bb' bc'.
+    R.pts_to byte_pos bp' **
+    R.pts_to bit_buf bb' **
+    R.pts_to bit_cnt bc' **
+    pure (reservoir_inv s bp' bb' bc' pos))
+{
+  let bc0 = !bit_cnt;
+  let bp0 = !byte_pos;
+  let bb0 = !bit_buf;
+  lemma_reservoir_pos_bounds s bp0 bb0 bc0 pos;
+  if (U32.lte bc0 32ul && SZ.lte 8sz (SZ.sub byte_len bp0)) {
+    let w = BO.load_be64 buf bp0;
+    lemma_reservoir_refill_unaligned_be64 s bp0 bb0 bc0 pos w;
+    let free_bits = U32.sub 64ul bc0;
+    let add_bytes = U32.shift_right free_bits 3ul;
+    let add_bits = U32.shift_left add_bytes 3ul;
+    let top_w = U64.shift_right w (U32.sub 64ul add_bits);
+    let rem_sh = U32.sub free_bits add_bits;
+    let aligned = U64.shift_left top_w rem_sh;
+    bit_buf := U64.add bb0 aligned;
+    bit_cnt := U32.add bc0 add_bits;
+    byte_pos := SZ.add bp0 (SZ.uint32_to_sizet add_bytes);
+  } else {
+    ()
   };
 }
 #pop-options
@@ -837,15 +966,126 @@ let lemma_rice_inv_done
     assert_norm (BS.spec_read_rice_block s cur_pos param 0 == Some (Seq.empty, cur_pos))
 #pop-options
 
+#push-options "--fuel 0 --ifuel 0 --z3rlimit 20"
+let lemma_rice_fast_step
+  (s: Seq.seq U8.t)
+  (bp: SZ.t)
+  (bb: U64.t{U64.v bb > 0})
+  (bc: U32.t)
+  (pos: nat)
+  (param: U32.t{1 <= U32.v param /\ U32.v param < 32})
+  (z: U32.t)
+  : Lemma
+    (requires
+      reservoir_inv s bp bb bc pos /\
+      U32.v z < 64 /\
+      pow2 (63 - U32.v z) <= U64.v bb /\
+      U64.v bb < pow2 (64 - U32.v z) /\
+      U32.v z + 1 + U32.v param < U32.v bc /\
+      U32.v z <= BS.rice_limit (U32.v param))
+    (ensures (
+      U32.v z < 63 /\
+      U32.v z + 1 < 64 /\
+      U32.v z + 1 + U32.v param < 64 /\
+      (let step1 = U32.add z 1ul in
+       let tot = U32.add step1 param in
+       let after_u = U64.shift_left bb step1 in
+       let r64 = U64.shift_right after_u (U32.sub 64ul param) in
+       let r = Cast.uint64_to_uint32 r64 in
+       let bb' = U64.shift_left bb tot in
+       let bc' = U32.sub bc tot in
+       U32.v r < pow2 (U32.v param) /\
+       U32.v z * pow2 (U32.v param) < pow2 32 /\
+       U32.v (U32.shift_left z param) + U32.v r < pow2 32 /\
+       reservoir_inv s bp bb' bc' (pos + U32.v tot) /\
+       BS.spec_read_rice_signed s pos (U32.v param) ==
+         Some (BS.zigzag_decode (U32.add (U32.shift_left z param) r), pos + U32.v tot)))) =
+  lemma_reservoir_pos_bounds s bp bb bc pos;
+  let lim = BS.rice_limit (U32.v param) in
+  lemma_reservoir_clz_found s bp bb bc pos 0 lim z;
+  let step1 = U32.add z 1ul in
+  let tot = U32.add step1 param in
+  let cnt1 = U32.sub bc step1 in
+  let after_u = U64.shift_left bb step1 in
+  assert (reservoir_inv s bp after_u cnt1 (pos + U32.v step1));
+  lemma_reservoir_read_bits s bp after_u cnt1 (pos + U32.v step1) param;
+  let r64 = U64.shift_right after_u (U32.sub 64ul param) in
+  let r = Cast.uint64_to_uint32 r64 in
+  lemma_rice_compose param z r;
+  lemma_reservoir_shift_left s bp bb bc pos tot;
+  assert (pos + U32.v step1 + U32.v param == pos + U32.v tot)
+#pop-options
+
+(** Cold-path single Rice symbol decoder (handles param=0, long unary, refill, EOF, overflow) *)
+#push-options "--z3rlimit 25 --fuel 0 --ifuel 0"
+fn br_read_rice_slow
+  (buf: A.array U8.t)
+  (byte_len: SZ.t)
+  (byte_pos: R.ref SZ.t)
+  (bit_buf: R.ref U64.t)
+  (bit_cnt: R.ref U32.t)
+  (param: U32.t{U32.v param < 32})
+  (limit: U32.t{U32.v limit == BS.rice_limit (U32.v param)})
+  (out_val: R.ref I32.t)
+  (#p_b: perm)
+  (#s: erased (Seq.seq U8.t){Seq.length s == SZ.v byte_len})
+  (#pos: erased nat)
+requires
+  A.pts_to buf #p_b s **
+  (exists* bp bb bc.
+    R.pts_to byte_pos bp **
+    R.pts_to bit_buf bb **
+    R.pts_to bit_cnt bc **
+    pure (reservoir_inv s bp bb bc pos)) **
+  (exists* ov. R.pts_to out_val ov)
+returns ok: bool
+ensures
+  A.pts_to buf #p_b s **
+  (exists* bp' bb' bc' v.
+    R.pts_to byte_pos bp' **
+    R.pts_to bit_buf bb' **
+    R.pts_to bit_cnt bc' **
+    R.pts_to out_val v **
+    pure (
+      if ok then (
+        match BS.spec_read_rice_signed s pos (U32.v param) with
+        | Some (ev, pos2) -> v == ev /\ reservoir_inv s bp' bb' bc' pos2
+        | None -> False
+      ) else (
+        BS.spec_read_rice_signed s pos (U32.v param) == None
+      )
+    ))
+{
+  let mut q_ref = 0ul;
+  let mut r_ref = 0ul;
+  let u_ok = br_read_unary buf byte_len byte_pos bit_buf bit_cnt limit q_ref #p_b #s #pos;
+  if (not u_ok) {
+    false
+  } else {
+    let q = !q_ref;
+    let pos1 : erased nat = hide ((reveal pos + U32.v q + 1) <: nat);
+    let b_ok = br_read_bits buf byte_len byte_pos bit_buf bit_cnt param r_ref #p_b #s #pos1;
+    if (not b_ok) {
+      false
+    } else {
+      let r = !r_ref;
+      lemma_rice_compose param q r;
+      let u = U32.add (U32.shift_left q param) r;
+      let signed_val = fast_zigzag_decode u;
+      out_val := signed_val;
+      true
+    }
+  }
+}
+#pop-options
+
 (**
  * Top-level verified FLAC Rice Signed Block Decoder (RFC 9639 §9.2.5).
  *
- * Reads `nvals` Rice-encoded signed 32-bit residuals starting at bit cursor `*bit_pos_ref`,
- * writing decoded samples into `out[0 .. nvals-1]` and updating `*bit_pos_ref` to the
- * exact bit position after the block.
- *
- * Returns `true` iff the bitstream contains `nvals` valid Rice symbols without EOF or
- * 32-bit overflow, and guarantees `out` is BIT-IDENTICAL to `Flac.BitSpec.spec_read_rice_block`.
+ * Uses un-aliased register locals (`r_bp`, `r_bb`, `r_bc`) that never have their
+ * address taken on the hot path, inlined 4-instruction unaligned 64-bit `load_be64`
+ * pre-refill, and a parallel-shift single-shot `clz64` + ZigZag fast path (~5 cycles
+ * loop-carried latency), falling back to `br_read_rice_slow` only on cold/EOF cases.
  *)
 #push-options "--z3rlimit 30 --fuel 0 --ifuel 0"
 fn read_rice_signed_block
@@ -883,17 +1123,20 @@ ensures
       ))
     ))
 {
-  (* Initialize 64-bit register reservoir from exact bit cursor *bit_pos_ref *)
+  (* Initialize 64-bit reservoir, then copy into un-aliased register locals *)
   let sp = !bit_pos_ref;
-  let mut byte_pos = 0sz;
-  let mut bit_buf = 0UL;
-  let mut bit_cnt = 0ul;
-  br_init buf byte_len sp byte_pos bit_buf bit_cnt #p_b #s;
+  let mut init_bp = 0sz;
+  let mut init_bb = 0UL;
+  let mut init_bc = 0ul;
+  br_init buf byte_len sp init_bp init_bb init_bc #p_b #s;
+
+  let mut r_bp = !init_bp;
+  let mut r_bb = !init_bb;
+  let mut r_bc = !init_bc;
 
   lemma_rice_limit_u32 param;
   let limit = U32.shift_right 0xfffffffful param;
-  let mut q_ref = 0ul;
-  let mut r_ref = 0ul;
+  let shift_r = U32.sub 64ul param;
   let mut idx = 0sz;
   let mut ok_flag = true;
 
@@ -903,11 +1146,9 @@ ensures
 
   while (!ok_flag && SZ.lt !idx nvals)
     invariant A.pts_to buf #p_b s
-    invariant live byte_pos
-    invariant live bit_buf
-    invariant live bit_cnt
-    invariant live q_ref
-    invariant live r_ref
+    invariant live r_bp
+    invariant live r_bb
+    invariant live r_bc
     invariant live idx
     invariant live ok_flag
     invariant live g_pos
@@ -915,7 +1156,7 @@ ensures
     invariant pure (
       SZ.v (value_of idx) <= SZ.v nvals /\
       Seq.length (value_of out) == SZ.v nvals /\
-      (!ok_flag ==> reservoir_inv s (value_of byte_pos) (value_of bit_buf) (value_of bit_cnt) (reveal (value_of g_pos))) /\
+      (!ok_flag ==> reservoir_inv s (value_of r_bp) (value_of r_bb) (value_of r_bc) (reveal (value_of g_pos))) /\
       rice_loop_inv s (SZ.v start_pos) (U32.v param) (SZ.v nvals) (SZ.v (value_of idx)) !ok_flag (reveal (value_of g_pos)) (value_of out)
     )
     decreases (if !ok_flag then SZ.v nvals - SZ.v !idx + 1 else 0)
@@ -923,25 +1164,70 @@ ensures
     let vi = !idx;
     let cur_pos = !g_pos;
     with cur_out. assert (A.pts_to out cur_out);
-    let u_ok = br_read_unary buf byte_len byte_pos bit_buf bit_cnt limit q_ref #p_b #s #cur_pos;
-    if (not u_ok) {
-      lemma_rice_inv_fail s (SZ.v start_pos) (U32.v param) (SZ.v nvals) (SZ.v vi) (reveal cur_pos) cur_out;
-      ok_flag := false;
+
+    (* Branchless 64-bit unaligned pre-refill when <= 32 bits remain (inlined by GCC into registers) *)
+    br_refill_fast64 buf byte_len r_bp r_bb r_bc #p_b #s #cur_pos;
+
+    let bb = !r_bb;
+    let bc = !r_bc;
+    let bp = !r_bp;
+    if (U32.gt param 0ul && U64.gt bb 0UL) {
+      let z = BO.clz64 bb;
+      let step1 = U32.add z 1ul;
+      let tot = U32.add step1 param;
+      if (U32.lt tot bc && U32.lte z limit) {
+        (* Fused parallel-shift register-only fast path (~5 cycles/sample critical path!) *)
+        lemma_rice_fast_step s bp bb bc (reveal cur_pos) param z;
+        let after_u = U64.shift_left bb step1;
+        let r64 = U64.shift_right after_u shift_r;
+        let r = Cast.uint64_to_uint32 r64;
+        r_bb := U64.shift_left bb tot;
+        r_bc := U32.sub bc tot;
+        let u = U32.add (U32.shift_left z param) r;
+        let signed_val = fast_zigzag_decode u;
+        let pos2 : erased nat = hide ((reveal cur_pos + U32.v tot) <: nat);
+        lemma_rice_inv_step s (SZ.v start_pos) (U32.v param) (SZ.v nvals) (SZ.v vi) (reveal cur_pos) (reveal pos2) cur_out signed_val;
+        out.(vi) <- signed_val;
+        g_pos := pos2;
+        idx := SZ.add vi 1sz;
+      } else {
+        let mut s_bp = bp;
+        let mut s_bb = bb;
+        let mut s_bc = bc;
+        let mut s_val = 0l;
+        let s_ok = br_read_rice_slow buf byte_len s_bp s_bb s_bc param limit s_val #p_b #s #cur_pos;
+        if (not s_ok) {
+          lemma_rice_inv_fail s (SZ.v start_pos) (U32.v param) (SZ.v nvals) (SZ.v vi) (reveal cur_pos) cur_out;
+          ok_flag := false;
+        } else {
+          r_bp := !s_bp;
+          r_bb := !s_bb;
+          r_bc := !s_bc;
+          let sv = !s_val;
+          let pos2 : erased nat = hide (snd (Some?.v (BS.spec_read_rice_signed s (reveal cur_pos) (U32.v param))));
+          lemma_rice_inv_step s (SZ.v start_pos) (U32.v param) (SZ.v nvals) (SZ.v vi) (reveal cur_pos) (reveal pos2) cur_out sv;
+          out.(vi) <- sv;
+          g_pos := pos2;
+          idx := SZ.add vi 1sz;
+        };
+      };
     } else {
-      let q = !q_ref;
-      let pos1 : erased nat = hide ((reveal cur_pos + U32.v q + 1) <: nat);
-      let b_ok = br_read_bits buf byte_len byte_pos bit_buf bit_cnt param r_ref #p_b #s #pos1;
-      if (not b_ok) {
+      let mut s_bp = bp;
+      let mut s_bb = bb;
+      let mut s_bc = bc;
+      let mut s_val = 0l;
+      let s_ok = br_read_rice_slow buf byte_len s_bp s_bb s_bc param limit s_val #p_b #s #cur_pos;
+      if (not s_ok) {
         lemma_rice_inv_fail s (SZ.v start_pos) (U32.v param) (SZ.v nvals) (SZ.v vi) (reveal cur_pos) cur_out;
         ok_flag := false;
       } else {
-        let r = !r_ref;
-        let pos2 : erased nat = hide ((reveal pos1 + U32.v param) <: nat);
-        lemma_rice_compose param q r;
-        let u = U32.add (U32.shift_left q param) r;
-        let signed_val = fast_zigzag_decode u;
-        lemma_rice_inv_step s (SZ.v start_pos) (U32.v param) (SZ.v nvals) (SZ.v vi) (reveal cur_pos) (reveal pos2) cur_out signed_val;
-        out.(vi) <- signed_val;
+        r_bp := !s_bp;
+        r_bb := !s_bb;
+        r_bc := !s_bc;
+        let sv = !s_val;
+        let pos2 : erased nat = hide (snd (Some?.v (BS.spec_read_rice_signed s (reveal cur_pos) (U32.v param))));
+        lemma_rice_inv_step s (SZ.v start_pos) (U32.v param) (SZ.v nvals) (SZ.v vi) (reveal cur_pos) (reveal pos2) cur_out sv;
+        out.(vi) <- sv;
         g_pos := pos2;
         idx := SZ.add vi 1sz;
       };
@@ -954,9 +1240,9 @@ ensures
   with o'. assert (A.pts_to out o');
   lemma_rice_inv_done s (SZ.v start_pos) (U32.v param) (SZ.v nvals) (SZ.v final_i) res_ok (reveal final_g) o';
   if (res_ok) {
-    let bp = !byte_pos;
-    let bb = !bit_buf;
-    let bc = !bit_cnt;
+    let bp = !r_bp;
+    let bb = !r_bb;
+    let bc = !r_bc;
     lemma_reservoir_pos_bounds s bp bb bc (reveal final_g);
     let final_bit_pos = SZ.sub (SZ.mul 8sz bp) (SZ.uint32_to_sizet bc);
     bit_pos_ref := final_bit_pos;

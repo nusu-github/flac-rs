@@ -264,6 +264,38 @@ let lemma_reservoir_refill_byte
   assert (b < pow2 8);
   assert (b * pow2 (56 - cnt) < pow2 (64 - cnt));
   M.pow2_le_compat 64 (64 - cnt)
+
+let lemma_reservoir_refill_chunk
+  (buf: seq U8.t)
+  (pos: nat)
+  (cnt: nat)
+  (add_bits: nat{1 <= add_bits /\ cnt + add_bits <= 64 /\ pos + cnt + add_bits <= total_bits buf})
+  : Lemma
+    (ensures (
+      let w = bits_val buf pos cnt * pow2 (64 - cnt) in
+      let chunk = bits_val buf (pos + cnt) add_bits in
+      let sh = 64 - (cnt + add_bits) in
+      w < pow2 64 /\
+      chunk * pow2 sh < pow2 64 /\
+      w + chunk * pow2 sh < pow2 64 /\
+      w + chunk * pow2 sh == bits_val buf pos (cnt + add_bits) * pow2 sh)) =
+  let w = bits_val buf pos cnt * pow2 (64 - cnt) in
+  let chunk = bits_val buf (pos + cnt) add_bits in
+  let sh = 64 - (cnt + add_bits) in
+  lemma_bits_val_split buf pos cnt add_bits;
+  assert (bits_val buf pos (cnt + add_bits) == bits_val buf pos cnt * pow2 add_bits + chunk);
+  M.pow2_plus add_bits sh;
+  assert (pow2 add_bits * pow2 sh == pow2 (64 - cnt));
+  M.distributivity_add_left (bits_val buf pos cnt * pow2 add_bits) chunk (pow2 sh);
+  M.paren_mul_right (bits_val buf pos cnt) (pow2 add_bits) (pow2 sh);
+  assert (w + chunk * pow2 sh == bits_val buf pos (cnt + add_bits) * pow2 sh);
+  lemma_bits_val_bound buf pos (cnt + add_bits);
+  M.pow2_plus (cnt + add_bits) sh;
+  assert (bits_val buf pos (cnt + add_bits) * pow2 sh < pow2 64);
+  lemma_bits_val_bound buf (pos + cnt) add_bits;
+  M.pow2_plus add_bits sh;
+  assert (chunk * pow2 sh < pow2 (64 - cnt));
+  M.pow2_le_compat 64 (64 - cnt)
 #pop-options
 
 (* ========================================================================= *)

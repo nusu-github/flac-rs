@@ -220,25 +220,348 @@ let lemma_simd_store_advance
   FStar.Classical.forall_intro aux
 #pop-options
 
-(**
- * Formally verified AVX2 SIMD FLAC LPC Residual Computation (RFC 9639 §9.2.3).
- *
- * Processes 8 samples per vector iteration using abstract 256-bit SIMD (`Flac.Simd.vec8_i32`),
- * followed by a verified scalar tail loop for the remaining `data_len % 8` samples.
- *
- * THEOREM PROVED BY F* + PULSE:
- *   The SIMD implementation produces a sequence BIT-IDENTICAL to the pure scalar
- *   RFC 9639 specification `Flac.Spec.spec_lpc_residual32`, with ZERO out-of-bounds
- *   accesses and ZERO signed 32-bit integer overflows.
- *)
+[@@"opaque_to_smt"]
+let simd_lane_inv
+  (coeffs: Seq.seq I32.t{1 <= Seq.length coeffs /\ Seq.length coeffs <= 32})
+  (d: Seq.seq I32.t{Seq.length d >= Seq.length coeffs})
+  (vi: nat{vi + 8 <= Seq.length d - Seq.length coeffs})
+  (j: nat{j <= Seq.length coeffs})
+  (s: V.vec8_i32)
+  : prop =
+  forall (l: nat). l < 8 ==>
+    I32.v (Seq.index (V.v8 s) l) ==
+      S.lpc_dot (seq_i32_to_int coeffs) (seq_i32_to_int d) (Seq.length coeffs + vi + l) j
+
+#push-options "--fuel 0 --ifuel 0 --z3rlimit 15"
+let lemma_simd_lane_init
+  (coeffs: Seq.seq I32.t{1 <= Seq.length coeffs /\ Seq.length coeffs <= 32})
+  (d: Seq.seq I32.t{Seq.length d >= Seq.length coeffs})
+  (vi: nat{vi + 8 <= Seq.length d - Seq.length coeffs})
+  (z: V.vec8_i32)
+  : Lemma
+    (requires forall (l: nat). l < 8 ==> I32.v (Seq.index (V.v8 z) l) == 0)
+    (ensures simd_lane_inv coeffs d vi 0 z) =
+  assert_norm (forall (ci di: Seq.seq int) (p: nat). p <= Seq.length di ==> S.lpc_dot ci di p 0 == 0);
+  reveal_opaque (`%simd_lane_inv) (simd_lane_inv coeffs d vi 0 z)
+
+let lemma_simd_lane_reveal
+  (coeffs: Seq.seq I32.t{1 <= Seq.length coeffs /\ Seq.length coeffs <= 32})
+  (d: Seq.seq I32.t{Seq.length d >= Seq.length coeffs})
+  (vi: nat{vi + 8 <= Seq.length d - Seq.length coeffs})
+  (s: V.vec8_i32)
+  : Lemma
+    (requires simd_lane_inv coeffs d vi (Seq.length coeffs) s)
+    (ensures forall (l: nat). l < 8 ==>
+      I32.v (Seq.index (V.v8 s) l) ==
+        S.lpc_dot (seq_i32_to_int coeffs) (seq_i32_to_int d) (Seq.length coeffs + vi + l) (Seq.length coeffs)) =
+  reveal_opaque (`%simd_lane_inv) (simd_lane_inv coeffs d vi (Seq.length coeffs) s)
+
+inline_for_extraction
+let v8_mac_lane
+  (coeffs: erased (Seq.seq I32.t){1 <= Seq.length coeffs /\ Seq.length coeffs <= 32})
+  (shift: erased nat{reveal shift < 32})
+  (d: erased (Seq.seq I32.t){Seq.length d >= Seq.length coeffs})
+  (vi: erased nat{reveal vi + 8 <= Seq.length d - Seq.length coeffs})
+  (vj: erased nat{reveal vj < Seq.length coeffs})
+  (s vc vd: V.vec8_i32)
+  : Pure (r:V.vec8_i32{simd_lane_inv coeffs d vi (reveal vj + 1) r})
+      (requires
+        lpc_residual32_safe coeffs shift d /\
+        simd_lane_inv coeffs d vi vj s /\
+        (forall (l: nat). l < 8 ==> Seq.index (V.v8 vc) l == Seq.index coeffs vj) /\
+        (forall (l: nat). l < 8 ==> Seq.index (V.v8 vd) l == Seq.index d (Seq.length coeffs + vi - vj - 1 + l)))
+      (ensures fun _ -> True) =
+  reveal_opaque (`%simd_lane_inv) (simd_lane_inv coeffs d vi vj s);
+  lemma_simd_dot_step coeffs shift d vi vj s vc vd;
+  let p = V.v8_mul vc vd in
+  let r = V.v8_add s p in
+  reveal_opaque (`%simd_lane_inv) (simd_lane_inv coeffs d vi (reveal vj + 1) r);
+  r
+#pop-options
+
 #push-options "--z3rlimit 20 --fuel 0 --ifuel 0"
-fn lpc_compute_residual_simd
+fn simd_finish_store_8
+  (data: A.array I32.t)
+  (lp_quantization: U32.t{U32.v lp_quantization < 32})
+  (residual: A.array I32.t)
+  (vi: SZ.t)
+  (bp: SZ.t)
+  (f: V.vec8_i32)
+  (#p_d: perm)
+  (#coeffs: erased (Seq.seq I32.t){1 <= Seq.length coeffs /\ Seq.length coeffs <= 32})
+  (#d: erased (Seq.seq I32.t){
+    Seq.length d >= Seq.length coeffs + SZ.v vi + 8 /\
+    lpc_residual32_safe coeffs (U32.v lp_quantization) d /\
+    (forall (k: nat). k < Seq.length d - Seq.length coeffs ==>
+      Int.fits (S.lpc_dot (seq_i32_to_int coeffs) (seq_i32_to_int d) (Seq.length coeffs + k) (Seq.length coeffs)) 32)
+  })
+  (#r_in: erased (Seq.seq I32.t){Seq.length r_in == Seq.length d - Seq.length coeffs})
+requires
+  A.pts_to data #p_d d **
+  A.pts_to residual r_in **
+  pure (
+    SZ.v bp == Seq.length coeffs + SZ.v vi /\
+    simd_lane_inv coeffs d (SZ.v vi) (Seq.length coeffs) f /\
+    (forall (k: nat). k < SZ.v vi ==>
+      I32.v (Seq.index r_in k) ==
+        Seq.index (S.spec_lpc_residual32 (seq_i32_to_int coeffs) (U32.v lp_quantization) (seq_i32_to_int d)) k)
+  )
+ensures exists* r_out.
+  A.pts_to data #p_d d **
+  A.pts_to residual r_out **
+  pure (
+    Seq.length r_out == Seq.length r_in /\
+    (forall (k: nat). k < SZ.v vi + 8 ==>
+      I32.v (Seq.index r_out k) ==
+        Seq.index (S.spec_lpc_residual32 (seq_i32_to_int coeffs) (U32.v lp_quantization) (seq_i32_to_int d)) k)
+  )
+{
+  lemma_simd_lane_reveal coeffs d (SZ.v vi) f;
+  let p = V.v8_sra f lp_quantization;
+  let cur = V.v8_load data bp;
+  lemma_simd_finish_step coeffs (U32.v lp_quantization) d (SZ.v vi) f p cur;
+  let rv = V.v8_sub cur p;
+  V.v8_store residual vi rv;
+  with r_out. assert (A.pts_to residual r_out);
+  lemma_simd_store_advance
+    (S.spec_lpc_residual32 (seq_i32_to_int coeffs) (U32.v lp_quantization) (seq_i32_to_int d))
+    r_in r_out (SZ.v vi) rv;
+}
+
+fn simd_compute_32_step
+  (data: A.array I32.t)
+  (qlp_coeff: A.array I32.t)
+  (order: U32.t{1 <= U32.v order /\ U32.v order <= 32})
+  (lp_quantization: U32.t{U32.v lp_quantization < 32})
+  (residual: A.array I32.t)
+  (vi: SZ.t)
+  (#p_d #p_c: perm)
+  (#coeffs: erased (Seq.seq I32.t){Seq.length coeffs == U32.v order})
+  (#d: erased (Seq.seq I32.t){
+    Seq.length d >= U32.v order + SZ.v vi + 32 /\
+    lpc_residual32_safe coeffs (U32.v lp_quantization) d /\
+    (forall (k: nat). k < Seq.length d - U32.v order ==>
+      Int.fits (S.lpc_dot (seq_i32_to_int coeffs) (seq_i32_to_int d) (U32.v order + k) (U32.v order)) 32)
+  })
+  (#r_in: erased (Seq.seq I32.t){Seq.length r_in == Seq.length d - U32.v order})
+requires
+  A.pts_to data #p_d d **
+  A.pts_to qlp_coeff #p_c coeffs **
+  A.pts_to residual r_in **
+  pure (
+    SZ.fits (U32.v order + SZ.v vi + 32) /\
+    (forall (k: nat). k < SZ.v vi ==>
+      I32.v (Seq.index r_in k) ==
+        Seq.index (S.spec_lpc_residual32 (seq_i32_to_int coeffs) (U32.v lp_quantization) (seq_i32_to_int d)) k)
+  )
+ensures exists* r_out.
+  A.pts_to data #p_d d **
+  A.pts_to qlp_coeff #p_c coeffs **
+  A.pts_to residual r_out **
+  pure (
+    Seq.length r_out == Seq.length r_in /\
+    (forall (k: nat). k < SZ.v vi + 32 ==>
+      I32.v (Seq.index r_out k) ==
+        Seq.index (S.spec_lpc_residual32 (seq_i32_to_int coeffs) (U32.v lp_quantization) (seq_i32_to_int d)) k)
+  )
+{
+  let ord = SZ.uint32_to_sizet order;
+  let vi1 = SZ.add vi 8sz;
+  let vi2 = SZ.add vi 16sz;
+  let vi3 = SZ.add vi 24sz;
+  let bp0 = SZ.add ord vi;
+  let bp1 = SZ.add ord vi1;
+  let bp2 = SZ.add ord vi2;
+  let bp3 = SZ.add ord vi3;
+  let z0 = V.v8_zero ();
+  let z1 = V.v8_zero ();
+  let z2 = V.v8_zero ();
+  let z3 = V.v8_zero ();
+  lemma_simd_lane_init coeffs d (SZ.v vi)  z0;
+  lemma_simd_lane_init coeffs d (SZ.v vi1) z1;
+  lemma_simd_lane_init coeffs d (SZ.v vi2) z2;
+  lemma_simd_lane_init coeffs d (SZ.v vi3) z3;
+  let mut vsum0 = z0;
+  let mut vsum1 = z1;
+  let mut vsum2 = z2;
+  let mut vsum3 = z3;
+  let mut j = 0sz;
+
+  while (SZ.lt !j ord)
+    invariant live j
+    invariant live vsum0
+    invariant live vsum1
+    invariant live vsum2
+    invariant live vsum3
+    invariant A.pts_to data #p_d d
+    invariant A.pts_to qlp_coeff #p_c coeffs
+    invariant pure (
+      SZ.v !j <= U32.v order /\
+      simd_lane_inv coeffs d (SZ.v vi)  (SZ.v !j) !vsum0 /\
+      simd_lane_inv coeffs d (SZ.v vi1) (SZ.v !j) !vsum1 /\
+      simd_lane_inv coeffs d (SZ.v vi2) (SZ.v !j) !vsum2 /\
+      simd_lane_inv coeffs d (SZ.v vi3) (SZ.v !j) !vsum3
+    )
+    decreases (U32.v order - SZ.v !j)
+  {
+    let vj = !j;
+    let s0 = !vsum0; let s1 = !vsum1; let s2 = !vsum2; let s3 = !vsum3;
+    let c = qlp_coeff.(vj);
+    let vc = V.v8_splat c;
+    let off0 = SZ.sub (SZ.sub bp0 vj) 1sz;
+    let off1 = SZ.sub (SZ.sub bp1 vj) 1sz;
+    let off2 = SZ.sub (SZ.sub bp2 vj) 1sz;
+    let off3 = SZ.sub (SZ.sub bp3 vj) 1sz;
+    let vd0 = V.v8_load data off0;
+    let n0 = v8_mac_lane coeffs (hide (U32.v lp_quantization)) d (hide (SZ.v vi))  (hide (SZ.v vj)) s0 vc vd0;
+    let vd1 = V.v8_load data off1;
+    let n1 = v8_mac_lane coeffs (hide (U32.v lp_quantization)) d (hide (SZ.v vi1)) (hide (SZ.v vj)) s1 vc vd1;
+    let vd2 = V.v8_load data off2;
+    let n2 = v8_mac_lane coeffs (hide (U32.v lp_quantization)) d (hide (SZ.v vi2)) (hide (SZ.v vj)) s2 vc vd2;
+    let vd3 = V.v8_load data off3;
+    let n3 = v8_mac_lane coeffs (hide (U32.v lp_quantization)) d (hide (SZ.v vi3)) (hide (SZ.v vj)) s3 vc vd3;
+    vsum0 := n0;
+    vsum1 := n1;
+    vsum2 := n2;
+    vsum3 := n3;
+    j := SZ.add vj 1sz;
+  };
+
+  let f0 = !vsum0; let f1 = !vsum1; let f2 = !vsum2; let f3 = !vsum3;
+  simd_finish_store_8 data lp_quantization residual vi  bp0 f0 #p_d #coeffs #d;
+  simd_finish_store_8 data lp_quantization residual vi1 bp1 f1 #p_d #coeffs #d;
+  simd_finish_store_8 data lp_quantization residual vi2 bp2 f2 #p_d #coeffs #d;
+  simd_finish_store_8 data lp_quantization residual vi3 bp3 f3 #p_d #coeffs #d;
+}
+
+fn simd_compute_8_step
+  (data: A.array I32.t)
+  (qlp_coeff: A.array I32.t)
+  (order: U32.t{1 <= U32.v order /\ U32.v order <= 32})
+  (lp_quantization: U32.t{U32.v lp_quantization < 32})
+  (residual: A.array I32.t)
+  (vi: SZ.t)
+  (#p_d #p_c: perm)
+  (#coeffs: erased (Seq.seq I32.t){Seq.length coeffs == U32.v order})
+  (#d: erased (Seq.seq I32.t){
+    Seq.length d >= U32.v order + SZ.v vi + 8 /\
+    lpc_residual32_safe coeffs (U32.v lp_quantization) d /\
+    (forall (k: nat). k < Seq.length d - U32.v order ==>
+      Int.fits (S.lpc_dot (seq_i32_to_int coeffs) (seq_i32_to_int d) (U32.v order + k) (U32.v order)) 32)
+  })
+  (#r_in: erased (Seq.seq I32.t){Seq.length r_in == Seq.length d - U32.v order})
+requires
+  A.pts_to data #p_d d **
+  A.pts_to qlp_coeff #p_c coeffs **
+  A.pts_to residual r_in **
+  pure (
+    SZ.fits (U32.v order + SZ.v vi + 8) /\
+    (forall (k: nat). k < SZ.v vi ==>
+      I32.v (Seq.index r_in k) ==
+        Seq.index (S.spec_lpc_residual32 (seq_i32_to_int coeffs) (U32.v lp_quantization) (seq_i32_to_int d)) k)
+  )
+ensures exists* r_out.
+  A.pts_to data #p_d d **
+  A.pts_to qlp_coeff #p_c coeffs **
+  A.pts_to residual r_out **
+  pure (
+    Seq.length r_out == Seq.length r_in /\
+    (forall (k: nat). k < SZ.v vi + 8 ==>
+      I32.v (Seq.index r_out k) ==
+        Seq.index (S.spec_lpc_residual32 (seq_i32_to_int coeffs) (U32.v lp_quantization) (seq_i32_to_int d)) k)
+  )
+{
+  let ord = SZ.uint32_to_sizet order;
+  let bp = SZ.add ord vi;
+  let z = V.v8_zero ();
+  lemma_simd_lane_init coeffs d (SZ.v vi) z;
+  let mut vsum = z;
+  let mut j = 0sz;
+
+  while (SZ.lt !j ord)
+    invariant live j
+    invariant live vsum
+    invariant A.pts_to data #p_d d
+    invariant A.pts_to qlp_coeff #p_c coeffs
+    invariant pure (
+      SZ.v !j <= U32.v order /\
+      simd_lane_inv coeffs d (SZ.v vi) (SZ.v !j) !vsum
+    )
+    decreases (U32.v order - SZ.v !j)
+  {
+    let vj = !j;
+    let s = !vsum;
+    let c = qlp_coeff.(vj);
+    let vc = V.v8_splat c;
+    let off = SZ.sub (SZ.sub bp vj) 1sz;
+    let vd = V.v8_load data off;
+    let n = v8_mac_lane coeffs (hide (U32.v lp_quantization)) d (hide (SZ.v vi)) (hide (SZ.v vj)) s vc vd;
+    vsum := n;
+    j := SZ.add vj 1sz;
+  };
+
+  let f = !vsum;
+  simd_finish_store_8 data lp_quantization residual vi bp f #p_d #coeffs #d;
+}
+
+[@@"opaque_to_smt"]
+let simd_coeff_splat
+  (coeffs: Seq.seq I32.t)
+  (j: nat{j < Seq.length coeffs})
+  (vc: V.vec8_i32)
+  : prop =
+  forall (l: nat). l < 8 ==> Seq.index (V.v8 vc) l == Seq.index coeffs j
+
+#push-options "--fuel 0 --ifuel 0 --z3rlimit 15"
+inline_for_extraction
+let v8_splat_coeff
+  (coeffs: erased (Seq.seq I32.t))
+  (j: erased nat{reveal j < Seq.length coeffs})
+  (c: I32.t{c == Seq.index coeffs j})
+  : Tot (vc:V.vec8_i32{simd_coeff_splat coeffs j vc}) =
+  let vc = V.v8_splat c in
+  reveal_opaque (`%simd_coeff_splat) (simd_coeff_splat coeffs j vc);
+  vc
+#pop-options
+
+#push-options "--z3rlimit 20 --fuel 0 --ifuel 0"
+fn simd_tap_load_mac
+  (data: A.array I32.t)
+  (off: SZ.t)
+  (s: V.vec8_i32)
+  (vc: V.vec8_i32)
+  (#p_d: perm)
+  (#coeffs: erased (Seq.seq I32.t){1 <= Seq.length coeffs /\ Seq.length coeffs <= 32})
+  (#shift: erased nat{reveal shift < 32})
+  (#d: erased (Seq.seq I32.t){Seq.length d >= Seq.length coeffs})
+  (#vi: erased nat{reveal vi + 8 <= Seq.length d - Seq.length coeffs})
+  (#vj: erased nat{reveal vj < Seq.length coeffs})
+requires
+  A.pts_to data #p_d d **
+  pure (
+    SZ.v off == Seq.length coeffs + reveal vi - reveal vj - 1 /\
+    lpc_residual32_safe coeffs shift d /\
+    simd_lane_inv coeffs d vi vj s /\
+    simd_coeff_splat coeffs vj vc
+  )
+returns r: V.vec8_i32
+ensures
+  A.pts_to data #p_d d **
+  pure (simd_lane_inv coeffs d vi (reveal vj + 1) r)
+{
+  reveal_opaque (`%simd_coeff_splat) (simd_coeff_splat coeffs vj vc);
+  let vd = V.v8_load data off;
+  v8_mac_lane coeffs shift d vi vj s vc vd
+}
+
+fn simd_tail_8_and_scalar
   (data: A.array I32.t)
   (data_len: SZ.t)
   (qlp_coeff: A.array I32.t)
   (order: U32.t{1 <= U32.v order /\ U32.v order <= 32})
   (lp_quantization: U32.t{U32.v lp_quantization < 32})
   (residual: A.array I32.t)
+  (start_i: SZ.t)
   (#p_d #p_c: perm)
   (#coeffs: erased (Seq.seq I32.t){Seq.length coeffs == U32.v order})
   (#d: erased (Seq.seq I32.t){
@@ -247,12 +570,18 @@ fn lpc_compute_residual_simd
     (forall (k: nat). k < SZ.v data_len ==>
       Int.fits (S.lpc_dot (seq_i32_to_int coeffs) (seq_i32_to_int d) (U32.v order + k) (U32.v order)) 32)
   })
-  (#r0: erased (Seq.seq I32.t){Seq.length r0 == SZ.v data_len})
+  (#r_in: erased (Seq.seq I32.t){Seq.length r_in == SZ.v data_len})
 requires
   A.pts_to data #p_d d **
   A.pts_to qlp_coeff #p_c coeffs **
-  A.pts_to residual r0 **
-  pure (SZ.fits (U32.v order + SZ.v data_len))
+  A.pts_to residual r_in **
+  pure (
+    SZ.fits (U32.v order + SZ.v data_len) /\
+    SZ.v start_i <= SZ.v data_len /\
+    (forall (k: nat). k < SZ.v start_i ==>
+      I32.v (Seq.index r_in k) ==
+        Seq.index (S.spec_lpc_residual32 (seq_i32_to_int coeffs) (U32.v lp_quantization) (seq_i32_to_int d)) k)
+  )
 ensures exists* r'.
   A.pts_to data #p_d d **
   A.pts_to qlp_coeff #p_c coeffs **
@@ -264,10 +593,9 @@ ensures exists* r'.
   )
 {
   let ord = SZ.uint32_to_sizet order;
-  let mut i = 0sz;
+  let mut i = start_i;
   let vec_limit = if SZ.gte data_len 8sz then SZ.sub data_len 7sz else 0sz;
 
-  (* --- Main AVX2 vectorized loop: 8 samples per iteration --- *)
   while (SZ.lt !i vec_limit)
     invariant live i
     invariant live residual
@@ -283,51 +611,10 @@ ensures exists* r'.
     decreases (SZ.v data_len - SZ.v !i)
   {
     let vi = !i;
-    let base_pos = SZ.add ord vi;
-    let mut vsum = V.v8_zero ();
-    let mut j = 0sz;
-    assert_norm (forall (ci di: Seq.seq int) (p: nat). p <= Seq.length di ==> S.lpc_dot ci di p 0 == 0);
-
-    while (SZ.lt !j ord)
-      invariant live j
-      invariant live vsum
-      invariant A.pts_to data #p_d d
-      invariant A.pts_to qlp_coeff #p_c coeffs
-      invariant pure (
-        SZ.v !j <= U32.v order /\
-        (forall (l: nat). l < 8 ==>
-          I32.v (Seq.index (V.v8 !vsum) l) ==
-            S.lpc_dot (seq_i32_to_int coeffs) (seq_i32_to_int d) (SZ.v base_pos + l) (SZ.v !j))
-      )
-      decreases (U32.v order - SZ.v !j)
-    {
-      let vj = !j;
-      let cur_sum = !vsum;
-      let c = qlp_coeff.(vj);
-      let vc = V.v8_splat c;
-      let load_off = SZ.sub (SZ.sub base_pos vj) 1sz;
-      let vd = V.v8_load data load_off;
-      lemma_simd_dot_step coeffs (U32.v lp_quantization) d (SZ.v vi) (SZ.v vj) cur_sum vc vd;
-      let vprod = V.v8_mul vc vd;
-      vsum := V.v8_add cur_sum vprod;
-      j := SZ.add vj 1sz;
-    };
-
-    let final_vsum = !vsum;
-    let vpred = V.v8_sra final_vsum lp_quantization;
-    let vcur = V.v8_load data base_pos;
-    lemma_simd_finish_step coeffs (U32.v lp_quantization) d (SZ.v vi) final_vsum vpred vcur;
-    let vres = V.v8_sub vcur vpred;
-    with r_prev. assert (A.pts_to residual r_prev);
-    V.v8_store residual vi vres;
-    with r_next. assert (A.pts_to residual r_next);
-    lemma_simd_store_advance
-      (S.spec_lpc_residual32 (seq_i32_to_int coeffs) (U32.v lp_quantization) (seq_i32_to_int d))
-      r_prev r_next (SZ.v vi) vres;
+    simd_compute_8_step data qlp_coeff order lp_quantization residual vi;
     i := SZ.add vi 8sz;
   };
 
-  (* --- Scalar tail loop: remaining < 8 samples --- *)
   while (SZ.lt !i data_len)
     invariant live i
     invariant live residual
@@ -382,4 +669,199 @@ ensures exists* r'.
   assert pure (seq_i32_to_int r' `Seq.equal`
     S.spec_lpc_residual32 (seq_i32_to_int coeffs) (U32.v lp_quantization) (seq_i32_to_int d));
 }
+
+fn simd_residual_order12
+  (data: A.array I32.t)
+  (data_len: SZ.t)
+  (qlp_coeff: A.array I32.t)
+  (lp_quantization: U32.t{U32.v lp_quantization < 32})
+  (residual: A.array I32.t)
+  (#p_d #p_c: perm)
+  (#coeffs: erased (Seq.seq I32.t){Seq.length coeffs == 12})
+  (#d: erased (Seq.seq I32.t){
+    Seq.length d == 12 + SZ.v data_len /\
+    lpc_residual32_safe coeffs (U32.v lp_quantization) d /\
+    (forall (k: nat). k < SZ.v data_len ==>
+      Int.fits (S.lpc_dot (seq_i32_to_int coeffs) (seq_i32_to_int d) (12 + k) 12) 32)
+  })
+  (#r0: erased (Seq.seq I32.t){Seq.length r0 == SZ.v data_len})
+requires
+  A.pts_to data #p_d d **
+  A.pts_to qlp_coeff #p_c coeffs **
+  A.pts_to residual r0 **
+  pure (SZ.fits (12 + SZ.v data_len))
+ensures exists* r'.
+  A.pts_to data #p_d d **
+  A.pts_to qlp_coeff #p_c coeffs **
+  A.pts_to residual r' **
+  pure (
+    Seq.length r' == SZ.v data_len /\
+    seq_i32_to_int r' `Seq.equal`
+      S.spec_lpc_residual32 (seq_i32_to_int coeffs) (U32.v lp_quantization) (seq_i32_to_int d)
+  )
+{
+  let q0  = v8_splat_coeff coeffs (hide 0)  (qlp_coeff.(0sz));
+  let q1  = v8_splat_coeff coeffs (hide 1)  (qlp_coeff.(1sz));
+  let q2  = v8_splat_coeff coeffs (hide 2)  (qlp_coeff.(2sz));
+  let q3  = v8_splat_coeff coeffs (hide 3)  (qlp_coeff.(3sz));
+  let q4  = v8_splat_coeff coeffs (hide 4)  (qlp_coeff.(4sz));
+  let q5  = v8_splat_coeff coeffs (hide 5)  (qlp_coeff.(5sz));
+  let q6  = v8_splat_coeff coeffs (hide 6)  (qlp_coeff.(6sz));
+  let q7  = v8_splat_coeff coeffs (hide 7)  (qlp_coeff.(7sz));
+  let q8  = v8_splat_coeff coeffs (hide 8)  (qlp_coeff.(8sz));
+  let q9  = v8_splat_coeff coeffs (hide 9)  (qlp_coeff.(9sz));
+  let q10 = v8_splat_coeff coeffs (hide 10) (qlp_coeff.(10sz));
+  let q11 = v8_splat_coeff coeffs (hide 11) (qlp_coeff.(11sz));
+
+  let sh : erased nat = hide (U32.v lp_quantization <: nat);
+  let mut i = 0sz;
+  let vec8_limit = if SZ.gte data_len 8sz then SZ.sub data_len 7sz else 0sz;
+
+  while (SZ.lt !i vec8_limit)
+    invariant live i
+    invariant live residual
+    invariant A.pts_to data #p_d d
+    invariant A.pts_to qlp_coeff #p_c coeffs
+    invariant pure (
+      SZ.v !i <= SZ.v data_len /\
+      Seq.length (value_of residual) == SZ.v data_len /\
+      (forall (k: nat). k < SZ.v !i ==>
+        I32.v (Seq.index (value_of residual) k) ==
+          Seq.index (S.spec_lpc_residual32 (seq_i32_to_int coeffs) (U32.v lp_quantization) (seq_i32_to_int d)) k)
+    )
+    decreases (SZ.v data_len - SZ.v !i)
+  {
+    let vi = !i;
+    let g_vi : erased nat = hide (SZ.v vi <: nat);
+    let z0 = V.v8_zero ();
+    lemma_simd_lane_init coeffs d (SZ.v vi) z0;
+
+    let s0 = simd_tap_load_mac data (SZ.add vi 11sz) z0 q0  #p_d #coeffs #sh #d #g_vi #(hide 0);
+    let s0 = simd_tap_load_mac data (SZ.add vi 10sz) s0 q1  #p_d #coeffs #sh #d #g_vi #(hide 1);
+    let s0 = simd_tap_load_mac data (SZ.add vi 9sz)  s0 q2  #p_d #coeffs #sh #d #g_vi #(hide 2);
+    let s0 = simd_tap_load_mac data (SZ.add vi 8sz)  s0 q3  #p_d #coeffs #sh #d #g_vi #(hide 3);
+    let s0 = simd_tap_load_mac data (SZ.add vi 7sz)  s0 q4  #p_d #coeffs #sh #d #g_vi #(hide 4);
+    let s0 = simd_tap_load_mac data (SZ.add vi 6sz)  s0 q5  #p_d #coeffs #sh #d #g_vi #(hide 5);
+    let s0 = simd_tap_load_mac data (SZ.add vi 5sz)  s0 q6  #p_d #coeffs #sh #d #g_vi #(hide 6);
+    let s0 = simd_tap_load_mac data (SZ.add vi 4sz)  s0 q7  #p_d #coeffs #sh #d #g_vi #(hide 7);
+    let s0 = simd_tap_load_mac data (SZ.add vi 3sz)  s0 q8  #p_d #coeffs #sh #d #g_vi #(hide 8);
+    let s0 = simd_tap_load_mac data (SZ.add vi 2sz)  s0 q9  #p_d #coeffs #sh #d #g_vi #(hide 9);
+    let s0 = simd_tap_load_mac data (SZ.add vi 1sz)  s0 q10 #p_d #coeffs #sh #d #g_vi #(hide 10);
+    let s0 = simd_tap_load_mac data vi               s0 q11 #p_d #coeffs #sh #d #g_vi #(hide 11);
+
+    simd_finish_store_8 data lp_quantization residual vi (SZ.add 12sz vi) s0 #p_d #coeffs #d;
+    i := SZ.add vi 8sz;
+  };
+
+  let cur_i = !i;
+  simd_tail_8_and_scalar data data_len qlp_coeff 12ul lp_quantization residual cur_i;
+}
+
+fn simd_residual_generic
+  (data: A.array I32.t)
+  (data_len: SZ.t)
+  (qlp_coeff: A.array I32.t)
+  (order: U32.t{1 <= U32.v order /\ U32.v order <= 32})
+  (lp_quantization: U32.t{U32.v lp_quantization < 32})
+  (residual: A.array I32.t)
+  (#p_d #p_c: perm)
+  (#coeffs: erased (Seq.seq I32.t){Seq.length coeffs == U32.v order})
+  (#d: erased (Seq.seq I32.t){
+    Seq.length d == U32.v order + SZ.v data_len /\
+    lpc_residual32_safe coeffs (U32.v lp_quantization) d /\
+    (forall (k: nat). k < SZ.v data_len ==>
+      Int.fits (S.lpc_dot (seq_i32_to_int coeffs) (seq_i32_to_int d) (U32.v order + k) (U32.v order)) 32)
+  })
+  (#r0: erased (Seq.seq I32.t){Seq.length r0 == SZ.v data_len})
+requires
+  A.pts_to data #p_d d **
+  A.pts_to qlp_coeff #p_c coeffs **
+  A.pts_to residual r0 **
+  pure (SZ.fits (U32.v order + SZ.v data_len))
+ensures exists* r'.
+  A.pts_to data #p_d d **
+  A.pts_to qlp_coeff #p_c coeffs **
+  A.pts_to residual r' **
+  pure (
+    Seq.length r' == SZ.v data_len /\
+    seq_i32_to_int r' `Seq.equal`
+      S.spec_lpc_residual32 (seq_i32_to_int coeffs) (U32.v lp_quantization) (seq_i32_to_int d)
+  )
+{
+  let mut i = 0sz;
+  let vec32_limit = if SZ.gte data_len 32sz then SZ.sub data_len 31sz else 0sz;
+
+  while (SZ.lt !i vec32_limit)
+    invariant live i
+    invariant live residual
+    invariant A.pts_to data #p_d d
+    invariant A.pts_to qlp_coeff #p_c coeffs
+    invariant pure (
+      SZ.v !i <= SZ.v data_len /\
+      Seq.length (value_of residual) == SZ.v data_len /\
+      (forall (k: nat). k < SZ.v !i ==>
+        I32.v (Seq.index (value_of residual) k) ==
+          Seq.index (S.spec_lpc_residual32 (seq_i32_to_int coeffs) (U32.v lp_quantization) (seq_i32_to_int d)) k)
+    )
+    decreases (SZ.v data_len - SZ.v !i)
+  {
+    let vi = !i;
+    simd_compute_32_step data qlp_coeff order lp_quantization residual vi;
+    i := SZ.add vi 32sz;
+  };
+
+  let cur_i = !i;
+  simd_tail_8_and_scalar data data_len qlp_coeff order lp_quantization residual cur_i;
+}
+
+(**
+ * Formally verified AVX2 SIMD FLAC LPC Residual Computation (RFC 9639 §9.2.3).
+ *
+ * Dispatches to:
+ *   - order=12: 8-sample AVX2 loop with q0..q11 preloaded in 12 YMM registers (zero spills, zero inner loop)
+ *   - generic orders 1..32: 32-sample 4x-unrolled AVX2 loop + 8-sample cleanup + scalar tail
+ *
+ * THEOREM PROVED BY F* + PULSE:
+ *   The SIMD implementation produces a sequence BIT-IDENTICAL to the pure scalar
+ *   RFC 9639 specification `Flac.Spec.spec_lpc_residual32`, with ZERO out-of-bounds
+ *   accesses and ZERO signed 32-bit integer overflows.
+ *)
+fn lpc_compute_residual_simd
+  (data: A.array I32.t)
+  (data_len: SZ.t)
+  (qlp_coeff: A.array I32.t)
+  (order: U32.t{1 <= U32.v order /\ U32.v order <= 32})
+  (lp_quantization: U32.t{U32.v lp_quantization < 32})
+  (residual: A.array I32.t)
+  (#p_d #p_c: perm)
+  (#coeffs: erased (Seq.seq I32.t){Seq.length coeffs == U32.v order})
+  (#d: erased (Seq.seq I32.t){
+    Seq.length d == U32.v order + SZ.v data_len /\
+    lpc_residual32_safe coeffs (U32.v lp_quantization) d /\
+    (forall (k: nat). k < SZ.v data_len ==>
+      Int.fits (S.lpc_dot (seq_i32_to_int coeffs) (seq_i32_to_int d) (U32.v order + k) (U32.v order)) 32)
+  })
+  (#r0: erased (Seq.seq I32.t){Seq.length r0 == SZ.v data_len})
+requires
+  A.pts_to data #p_d d **
+  A.pts_to qlp_coeff #p_c coeffs **
+  A.pts_to residual r0 **
+  pure (SZ.fits (U32.v order + SZ.v data_len))
+ensures exists* r'.
+  A.pts_to data #p_d d **
+  A.pts_to qlp_coeff #p_c coeffs **
+  A.pts_to residual r' **
+  pure (
+    Seq.length r' == SZ.v data_len /\
+    seq_i32_to_int r' `Seq.equal`
+      S.spec_lpc_residual32 (seq_i32_to_int coeffs) (U32.v lp_quantization) (seq_i32_to_int d)
+  )
+{
+  if (order = 12ul) {
+    simd_residual_order12 data data_len qlp_coeff lp_quantization residual;
+  } else {
+    simd_residual_generic data data_len qlp_coeff order lp_quantization residual;
+  }
+}
+#pop-options
 #pop-options
