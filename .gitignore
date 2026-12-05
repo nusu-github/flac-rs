@@ -102,3 +102,10 @@ CTestTestfile.cmake
 _deps
 
 /.vs*/
+
+# flac-rs Rust & verification build artifacts
+.agents/
+/target/
+proofs/lean/.lake/
+**/__pycache__/
+*.py[cod]
