@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["rust/*"]
+exclude = ["e2e_tests"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(verus_only)',
+    'cfg(verus_keep_ghost)',
+    'cfg(verus_keep_ghost_body)',
+] }
